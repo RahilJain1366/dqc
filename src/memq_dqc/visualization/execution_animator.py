@@ -346,7 +346,9 @@ class NetworkExecutionAnimation:
         self._schedule = schedule
         self._mode: PlaybackMode = mode
         self._nodes: list[PhysicalQubit] = list(network.graph.nodes)
-        self._label_to_node = _build_label_index(self._nodes)
+        self._label_to_node = _build_label_index(
+            self._nodes, network.memory_slots()
+        )
         _validate_schedule_qubits(schedule, self._label_to_node)
 
         self._event_nodes = {
@@ -912,6 +914,7 @@ class NetworkExecutionAnimation:
 
 def _build_label_index(
     nodes: list[PhysicalQubit],
+    memory_slots: dict[PhysicalQubit, int] | None = None,
 ) -> dict[str, PhysicalQubit]:
     """Map scheduler qubit labels to network graph nodes.
 
@@ -919,16 +922,23 @@ def _build_label_index(
     qubits and ``c<qpu>[<id>]`` for communication qubits, which differs from
     the ``q_<qpu>_<id>`` form [PhysicalQubit.label][memq_dqc.network.network_graph.PhysicalQubit.label] uses. The label is
     rebuilt from each node's own fields rather than parsed from the schedule,
-    so the two stay in step.
+    so the two stay in step. Memory qubits are labelled by their circuit
+    register slot (see `NetworkGraph.memory_slots`), not their network id.
 
     Args:
         nodes: Network graph nodes.
+        memory_slots: Register slot of each memory qubit, from
+            ``NetworkGraph.memory_slots()``.
 
     Returns:
         Mapping of scheduler label to node.
     """
+    memory_slots = memory_slots or {}
     index: dict[str, PhysicalQubit] = {}
     for node in nodes:
+        if node in memory_slots:
+            index[f"q{node.qpu_id}[{memory_slots[node]}]"] = node
+            continue
         prefix = "c" if node.is_communication else "q"
         index[f"{prefix}{node.qpu_id}[{node.qubit_id}]"] = node
     return index

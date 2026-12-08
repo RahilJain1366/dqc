@@ -922,8 +922,8 @@ def test_extract_distributed_circuit_raises_on_statement_undercount(
     original = circuit_module.build_distributed_statements
 
     def _truncated(*args: Any, **kwargs: Any):
-        statements, swaps_added = original(*args, **kwargs)
-        return statements[:1], swaps_added
+        statements, swaps_added, memory_usage = original(*args, **kwargs)
+        return statements[:1], swaps_added, memory_usage
 
     program = load_qasm_program(str(simple1_circuit_path))
     network = NetworkGraph(str(three_comp_one_comm_x2_network_path))

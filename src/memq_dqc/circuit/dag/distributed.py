@@ -16,13 +16,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
 from openqasm3 import ast
 
 from memq_dqc.builder.extract_utils import (
+    MoveOp,
     SwapOp,
+    _synthesize_boundary_ops,
     circuit_qubit_physical_map,
     window_final_op_id_map,
 )
@@ -47,10 +49,13 @@ from memq_dqc.circuit.dag.routing import (
 from memq_dqc.circuit.dag.swap_builders import (
     PlacementSwap,
     _build_local_swap_gate,
+    _build_rswap_statement_from_positions,
     _build_rswap_statements_for_swap,
+    _build_teleport_statement_from_positions,
     _validate_local_swap_pair,
 )
 from memq_dqc.circuit.op import CAT_PROXY_X_ANNOTATION, Op
+from memq_dqc.network.network_graph import STATE_TRANSFER_EBIT_COSTS
 from memq_dqc.preprocessing.qasm.ast_utils import clone_statement_node
 from memq_dqc.preprocessing.qasm.types import (
     CircuitQubit,
@@ -65,7 +70,9 @@ if TYPE_CHECKING:
     from memq_dqc.network import NetworkGraph
     from memq_dqc.partition.partitioner import QPU
 
-_REMOTE_GATE_NAMES = frozenset({"rcx", "rcp", "rcry", "rcz", "rswap"})
+_REMOTE_GATE_NAMES = frozenset(
+    {"rcx", "rcp", "rcry", "rcz", *STATE_TRANSFER_EBIT_COSTS}
+)
 _DEFERRED_EBIT_GATE_NAMES = _REMOTE_GATE_NAMES | {"catent", "catdisent"}
 
 
@@ -209,14 +216,15 @@ def build_distributed_statements(
     statements: list[CleanedStatement],
     remote_statement_ids: set[int],
     windows: list[list[Op]],
-    swaps_schedule: list[list[SwapOp]],
+    swaps_schedule: list[list[SwapOp | MoveOp]],
     schedule: list[dict[QPU, set[int]]],
     network: NetworkGraph,
     comp_qubits_per_qpu: list[int] | None = None,
     comm_qubits_per_qpu: list[int] | None = None,
     ebit_assignment: bool = True,
     gate_group_op_ids: tuple[tuple[int, ...], ...] = (),
-) -> tuple[list[CleanedStatement], int]:
+    mem_qubits_per_qpu: list[int] | None = None,
+) -> tuple[list[CleanedStatement], int, list[dict[int, int]]]:
     """Build distributed program statements with remote operations.
 
     Utilizes partition to remap circuit qubits to physical qubits, then
@@ -229,7 +237,8 @@ def build_distributed_statements(
             routing. The builder rechecks live placements while emitting
             statements because inserted swaps can change later placements.
         windows: Operation windows used for schedule-aware remapping.
-        swaps_schedule: Swap operations inserted between adjacent windows.
+        swaps_schedule: Swap operations inserted between adjacent windows,
+            plus one-way `MoveOp` relocations when memory is in use.
         schedule: Per-window mapping from QPU to assigned circuit qubits.
         comp_qubits_per_qpu: Optional computation-qubit capacities by QPU.
         comm_qubits_per_qpu: Optional communication-qubit counts by QPU.
@@ -238,9 +247,18 @@ def build_distributed_statements(
             communication-qubit operands and declarations.
         gate_group_op_ids: Operation IDs for detected gate groups that may
             share cat-entanglement in the emitted program.
+        mem_qubits_per_qpu: Optional memory budget by QPU, in sorted QPU
+            order. When any entry is positive, slots ``comp..comp+mem-1`` of
+            each QPU register are storage-only memory: qubits reach them only
+            through local swaps, qubits move between QPUs with one-way
+            ``teleport`` when the destination has room, and every qubit a
+            window acts on sits on a computation slot. Requires
+            ``comp_qubits_per_qpu``.
 
     Returns:
-        The updated cleaned statements and the number of inserted local swaps.
+        The updated cleaned statements, the number of inserted local swaps,
+        and per-window memory usage (``{qpu_id: qubits on memory slots}`` at
+        the start of each window; empty without memory).
 
     Raises:
         ValueError: If window, schedule, or swap dimensions are invalid.
@@ -271,10 +289,9 @@ def build_distributed_statements(
     final_ops_in_windows = set(window_final_op_id_map(windows).values())
     # Create dictionary that maps each operation ID to its window index
     window_map = window_op_map(windows)
-    circuit_qubit_to_physical = circuit_qubit_physical_map(
-        schedule, swaps_schedule
-    )
-    current_circuit_qubit_to_physical = circuit_qubit_to_physical[0].copy()
+    current_circuit_qubit_to_physical = circuit_qubit_physical_map(
+        schedule, []
+    )[0]
     # Create sorted list of QPU ID's from the schedule
     schedule_qpu_ids = sorted(qpu.id for qpu in schedule[0].keys())
 
@@ -301,6 +318,34 @@ def build_distributed_statements(
             f"{schedule_qpu_ids} != {network_qpu_ids}."
         )
 
+    memory: _MemoryLayout | None = None
+    if mem_qubits_per_qpu is not None and any(mem_qubits_per_qpu):
+        if comp_capacity_by_schedule_qpu is None:
+            raise ValueError(
+                "mem_qubits_per_qpu requires comp_qubits_per_qpu."
+            )
+        if len(mem_qubits_per_qpu) != len(schedule_qpu_ids):
+            raise ValueError(
+                "mem_qubits_per_qpu length must match the number of QPUs in "
+                f"schedule: {len(mem_qubits_per_qpu)} != "
+                f"{len(schedule_qpu_ids)}."
+            )
+        memory = _MemoryLayout(
+            placement=current_circuit_qubit_to_physical,
+            comp=comp_capacity_by_schedule_qpu,
+            storage={
+                qpu_id: comp_capacity_by_schedule_qpu[qpu_id] + mem
+                for qpu_id, mem in zip(
+                    schedule_qpu_ids, mem_qubits_per_qpu, strict=True
+                )
+            },
+            network=network,
+        )
+        active_by_window = [
+            {q for op in window for q in op.qubit_indices}
+            for window in windows
+        ]
+
     # Build list of statements for distributed program
     distributed_statements: list[CleanedStatement] = []
     local_swaps_added = 0
@@ -317,6 +362,11 @@ def build_distributed_statements(
         mapped_node = statement.node
         if statement.is_op:
             op_id += 1
+            if memory is not None and op_id == 0:
+                # Window 0 starts from sorted slots; put its qubits on comp.
+                fixup = memory.fixup(active_by_window[0])
+                distributed_statements.extend(fixup)
+                local_swaps_added += len(fixup)
             # Determine window of current statement (if it is an operation)
             current_window_idx = window_map.get(op_id, current_window_idx)
             group_op_ids = gate_group_starts.get(op_id)
@@ -473,11 +523,39 @@ def build_distributed_statements(
                     "Network graph is required to build remote swaps "
                     "with communication qubits."
                 )
+            if memory is not None:
+                memory.keep = active_by_window[swap_window_idx + 1]
+                # Routed remote gates may leave qubits on intermediary QPUs,
+                # so derive this boundary's moves from the live placement.
+                target = schedule[swap_window_idx + 1]
+                live = {
+                    qpu: {
+                        q
+                        for q, (q_qpu, _) in memory.placement.items()
+                        if q_qpu == qpu.id
+                    }
+                    for qpu in target
+                }
+                swaps = _synthesize_boundary_ops(
+                    [live, target], memory.storage
+                )[0]
             for swap in swaps:
                 if network_graph is None:
                     raise ValueError(
                         "Network graph is required to build remote swaps "
                         "with communication qubits."
+                    )
+                if memory is not None:
+                    if isinstance(swap, MoveOp):
+                        distributed_statements.extend(
+                            memory.move(swap.q, swap.to_qpu)
+                        )
+                        distributed_gate_emitted = True
+                        continue
+                    # rswap acts on computation slots only.
+                    distributed_statements.extend(
+                        memory.ensure_on_comp(swap.q0, avoid={swap.q1})
+                        + memory.ensure_on_comp(swap.q1, avoid={swap.q0})
                     )
                 current_swap = SwapOp(
                     q0=swap.q0,
@@ -514,6 +592,10 @@ def build_distributed_statements(
                     current_circuit_qubit_to_physical,
                     placement_swaps,
                 )
+            if memory is not None:
+                fixup = memory.fixup(active_by_window[swap_window_idx + 1])
+                distributed_statements.extend(fixup)
+                local_swaps_added += len(fixup)
             current_window_idx += 1
             swap_window_idx += 1
     # Add custom distributed gateset if remote gates or swaps are present
@@ -544,10 +626,18 @@ def build_distributed_statements(
     distributed_statements = _replace_qubit_declarations(
         distributed_statements,
         schedule,
-        comp_qubits_per_qpu,
+        (
+            [memory.storage[qpu_id] for qpu_id in schedule_qpu_ids]
+            if memory is not None
+            else comp_qubits_per_qpu
+        ),
         comm_qubits_per_qpu if ebit_assignment else None,
     )
-    return distributed_statements, local_swaps_added
+    return (
+        distributed_statements,
+        local_swaps_added,
+        memory.usage if memory is not None else [],
+    )
 
 
 def _build_local_boundary_swap(swap: SwapOp) -> CleanedQuantumGate:
@@ -693,7 +783,7 @@ def _split_groupable_remote_gate(
     if (
         catent.name != "catent"
         or remote_gate.name not in _REMOTE_GATE_NAMES
-        or remote_gate.name == "rswap"
+        or remote_gate.name in STATE_TRANSFER_EBIT_COSTS
         or catdisent.name != "catdisent"
     ):
         return None
@@ -785,4 +875,163 @@ def count_remote_gates(
     Returns:
         The number of operations tagged as remote gates.
     """
-    return sum(1 for op in ops if op.name in _REMOTE_GATE_NAMES - {"rswap"})
+    return sum(
+        1
+        for op in ops
+        if op.name in _REMOTE_GATE_NAMES - STATE_TRANSFER_EBIT_COSTS.keys()
+    )
+
+
+@dataclass
+class _MemoryLayout:
+    """Live slot bookkeeping for QPUs with storage-only memory slots.
+
+    Slots ``0..comp-1`` of a QPU are computation qubits and
+    ``comp..storage-1`` are memory. Remote operations only ever touch
+    computation slots; memory is reached through local swaps, so e-bit
+    resolution stays unchanged.
+    """
+
+    placement: dict[int, tuple[int, int]]
+    comp: dict[int, int]
+    storage: dict[int, int]
+    network: NetworkGraph
+    keep: set[int] = field(default_factory=set)
+    """Qubits the next window acts on; kept on computation slots if possible."""
+    usage: list[dict[int, int]] = field(default_factory=list)
+    """Qubits on memory slots per QPU at the start of each window."""
+
+    def _occupant(self, pos: tuple[int, int]) -> int | None:
+        return next((q for q, p in self.placement.items() if p == pos), None)
+
+    def _free(self, qpu: int, slots: range) -> list[int]:
+        used = {
+            slot for q_qpu, slot in self.placement.values() if q_qpu == qpu
+        }
+        return [slot for slot in slots if slot not in used]
+
+    def _evictable_comp_slot(self, qpu: int, avoid: set[int]) -> int:
+        """Return a comp slot on ``qpu``, preferring idle or empty ones."""
+
+        def rank(slot: int) -> tuple[bool, bool, int]:
+            occupant = self._occupant((qpu, slot))
+            return (occupant in avoid, occupant in self.keep, slot)
+
+        return min(range(self.comp[qpu]), key=rank)
+
+    def _local_swap(
+        self, qpu: int, slot_a: int, slot_b: int
+    ) -> CleanedQuantumGate:
+        pos_a, pos_b = (qpu, slot_a), (qpu, slot_b)
+        statement = _build_local_boundary_swap(SwapOp(-1, -1, pos_a, pos_b))
+        _apply_placement_swap(self.placement, pos_a, pos_b)
+        return statement
+
+    def ensure_on_comp(
+        self, q: int, avoid: set[int] | None = None
+    ) -> list[CleanedStatement]:
+        """Move ``q`` from memory onto a computation slot of its QPU."""
+        qpu, slot = self.placement[q]
+        if slot < self.comp[qpu]:
+            return []
+        target = self._evictable_comp_slot(qpu, (avoid or set()) | {q})
+        return [self._local_swap(qpu, slot, target)]
+
+    def _make_free_comp_slot(
+        self, qpu: int, avoid: set[int]
+    ) -> tuple[list[CleanedStatement], int | None]:
+        """Free a comp slot on ``qpu``, parking an occupant in memory."""
+        free_comp = self._free(qpu, range(self.comp[qpu]))
+        if free_comp:
+            return [], free_comp[0]
+        free_mem = self._free(qpu, range(self.comp[qpu], self.storage[qpu]))
+        if not free_mem:
+            return [], None
+        slot = self._evictable_comp_slot(qpu, avoid)
+        return [self._local_swap(qpu, slot, free_mem[0])], slot
+
+    def move(self, q: int, to_qpu: int) -> list[CleanedStatement]:
+        """Teleport ``q`` one way to ``to_qpu``, hop by hop if not linked.
+
+        An intermediate QPU with no free storage is crossed with an
+        ``rswap`` against one of its qubits. Once ``q`` teleports on into a
+        QPU with room, the displaced qubits are teleported back in reverse
+        order, each into the slot freed just before it.
+
+        Raises:
+            ValueError: If ``to_qpu`` itself has no free storage.
+        """
+        statements = self.ensure_on_comp(q)
+        route = self.network._shortest_qpu_path_with_min_pairs(
+            source_qpu_id=self.placement[q][0],
+            target_qpu_id=to_qpu,
+            min_pairs=1,
+            pair_counts=self.network._remote_comm_pair_counts(),
+        )
+        returning: list[tuple[int, tuple[int, int]]] = []
+        for hop in route[1:]:
+            src = self.placement[q]
+            prepared, slot = self._make_free_comp_slot(hop, {q})
+            statements.extend(prepared)
+            if slot is None:
+                if hop == to_qpu:
+                    raise ValueError(
+                        f"Cannot move qubit {q} to QPU {to_qpu}: it has no "
+                        "free storage for a one-way teleport."
+                    )
+                # Full intermediate: exchange now, return the displaced
+                # qubit once ``q`` has teleported on.
+                slot = self._evictable_comp_slot(hop, {q})
+                displaced = self._occupant((hop, slot))
+                statements.append(
+                    _build_rswap_statement_from_positions(
+                        src, (hop, slot), self.network
+                    )
+                )
+                _apply_placement_swap(self.placement, src, (hop, slot))
+                if displaced is not None:
+                    returning.append((displaced, (hop, slot)))
+                continue
+            statements.append(
+                _build_teleport_statement_from_positions(
+                    src, (hop, slot), self.network
+                )
+            )
+            self.placement[q] = (hop, slot)
+            while returning:
+                back_q, back_pos = returning.pop()
+                statements.append(
+                    _build_teleport_statement_from_positions(
+                        self.placement[back_q], back_pos, self.network
+                    )
+                )
+                self.placement[back_q] = back_pos
+        return statements
+
+    def fixup(self, active: set[int]) -> list[CleanedStatement]:
+        """Put every qubit in ``active`` on a computation slot.
+
+        Raises:
+            ValueError: If a QPU holds more active qubits than it has
+                computation slots.
+        """
+        self.keep = active
+        statements: list[CleanedStatement] = []
+        for q in sorted(active):
+            qpu, slot = self.placement[q]
+            if slot < self.comp[qpu]:
+                continue
+            target = self._evictable_comp_slot(qpu, set())
+            if self._occupant((qpu, target)) in active:
+                raise ValueError(
+                    f"QPU {qpu} holds more qubits active in one window than "
+                    f"its {self.comp[qpu]} computation slots."
+                )
+            statements.append(self._local_swap(qpu, slot, target))
+        # fixup runs once at the start of every window: record occupancy.
+        in_memory = dict.fromkeys(self.comp, 0)
+        for qpu, slot in self.placement.values():
+            if slot >= self.comp[qpu]:
+                in_memory[qpu] += 1
+        self.usage.append(in_memory)
+        return statements

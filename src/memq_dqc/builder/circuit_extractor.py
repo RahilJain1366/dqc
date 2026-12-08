@@ -29,6 +29,9 @@ from openqasm3 import ast
 from memq_dqc._logging import StepTimer, workflow_logging
 from memq_dqc.builder.extract_utils import (
     GroupDurationLimit,
+    MoveOp,
+    SwapOp,
+    _synthesize_boundary_ops,
     identify_gate_groups,
     identify_remote_gates,
     synthesize_state_teleportation_swaps,
@@ -36,7 +39,7 @@ from memq_dqc.builder.extract_utils import (
 from memq_dqc.circuit.op import Op
 from memq_dqc.network.network_graph import (
     REMOTE_GATE_EBIT_COST,
-    REMOTE_SWAP_EBIT_COST,
+    STATE_TRANSFER_EBIT_COSTS,
 )
 from memq_dqc.partition import Partitioner
 from memq_dqc.preprocessing.qasm.types import (
@@ -138,7 +141,26 @@ def extract_distributed_circuit(
 
         remote_analysis_timer = StepTimer()
         remote_gates = identify_remote_gates(circuit, partitioner)
-        swap_schedule = synthesize_state_teleportation_swaps(schedule)
+        memory_budget = partitioner.memory_budget
+        comp_qubits_per_qpu = partitioner.network.comp_qubits_per_qpu()
+        swap_schedule: list[list[SwapOp | MoveOp]]
+        if any(memory_budget):
+            swap_schedule = _synthesize_boundary_ops(
+                schedule,
+                {
+                    qpu_id: comp + mem
+                    for qpu_id, comp, mem in zip(
+                        partitioner.network.qpu_ids(),
+                        comp_qubits_per_qpu,
+                        memory_budget,
+                        strict=True,
+                    )
+                },
+            )
+        else:
+            swap_schedule = list(
+                synthesize_state_teleportation_swaps(schedule)
+            )
         num_swaps = sum(
             len(timestep_swaps) for timestep_swaps in swap_schedule
         )
@@ -179,7 +201,6 @@ def extract_distributed_circuit(
             total_grouped_gates / len(group_indices) if group_indices else 0
         )
         remote_statement_ids = {op.statement_id for op, _ in remote_gates}
-        comp_qubits_per_qpu = partitioner.network.comp_qubits_per_qpu()
         comm_qubits_per_qpu = partitioner.network.comm_qubits_per_qpu()
         num_comm_registers = (
             sum(1 for count in comm_qubits_per_qpu if count > 0)
@@ -198,6 +219,7 @@ def extract_distributed_circuit(
             network=partitioner.network,
             ebit_assignment=ebit_assignment,
             gate_group_op_ids=gate_group_op_ids,
+            mem_qubits_per_qpu=memory_budget,
         )
         logger.debug(
             "Built distributed circuit in %.3fs.",
@@ -317,9 +339,9 @@ def _exact_entanglement_cost(distributed: DistributedCircuit) -> float:
     in ``catent``; when e-bit assignment is deferred and communication
     operands have been stripped, one pair is required per gate.
 
-    A remote swap carries no cat-entanglement: it teleports both states and
-    always costs `REMOTE_SWAP_EBIT_COST` pairs, counted directly from
-    each emitted ``rswap``.
+    State transfers carry no cat-entanglement and are counted directly from
+    `STATE_TRANSFER_EBIT_COSTS`: each ``rswap`` teleports both states
+    (two pairs) and each one-way ``teleport`` costs one pair.
 
     Raises:
         ValueError: If a cat-entanglement pair is malformed or unmatched.
@@ -329,8 +351,8 @@ def _exact_entanglement_cost(distributed: DistributedCircuit) -> float:
     for index, statement in enumerate(distributed.statements):
         if not isinstance(statement, CleanedQuantumGate):
             continue
-        if statement.name == "rswap":
-            exact_cost += float(REMOTE_SWAP_EBIT_COST)
+        if statement.name in STATE_TRANSFER_EBIT_COSTS:
+            exact_cost += float(STATE_TRANSFER_EBIT_COSTS[statement.name])
         elif statement.name == "catent":
             if pending_catent is not None:
                 pending_index, _, _ = pending_catent

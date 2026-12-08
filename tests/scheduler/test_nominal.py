@@ -14,6 +14,7 @@
 
 """Tests for the zero-EPR-wait nominal schedule and instance assembly."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -24,7 +25,12 @@ from memq_dqc import (
     compute_scheduling_source_fingerprint,
     load_settings,
 )
-from memq_dqc.scheduler import scheduling_instance_to_json
+from memq_dqc.assets import circuit_path
+from memq_dqc.network import generate_network
+from memq_dqc.scheduler import (
+    scheduling_instance_from_json,
+    scheduling_instance_to_json,
+)
 from memq_dqc.scheduler.instance import (
     SchedulingCompileOptions,
     SchedulingInstance,
@@ -304,3 +310,29 @@ def test_empty_overrides_leave_the_fingerprint_unchanged(
     )
 
     assert baseline == explicit_default
+
+
+def test_memory_qubits_are_resources(tmp_path: Path) -> None:
+    network = tmp_path / "net.json"
+    network.write_text(
+        json.dumps(generate_network(4, 7, "ring", memory_qubits_per_qpu=2))
+    )
+    instance = compile_scheduling_instance(circuit_path("adder_n28"), network)
+
+    resource_types = {
+        r.resource_id: r.resource_type for r in instance.resources
+    }
+    memory = {rid for rid, kind in resource_types.items() if kind == "memory"}
+    used = {
+        q
+        for op in instance.operations
+        for q in (*op.data_qubits, *op.comm_qubits)
+    }
+    assert len(memory) == 8
+    assert used <= resource_types.keys()
+    assert used & memory, "the compile should park a qubit in memory"
+    assert any(op.name == "teleport" for op in instance.operations)
+    assert (
+        scheduling_instance_from_json(scheduling_instance_to_json(instance))
+        == instance
+    )

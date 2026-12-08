@@ -21,18 +21,29 @@ The resulting graph reflects local and remote connectivity between qubits.
 
 import json
 import re
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Iterable
 from dataclasses import dataclass
 
 import matplotlib.pyplot as plt
 import networkx as nx
 
+from .validation import _QUBIT_TYPES
+
 REMOTE_GATE_EBIT_COST = 1
 """E-bit pairs consumed by one remote two-qubit gate (one cat-entanglement)."""
 
 REMOTE_SWAP_EBIT_COST = 2
 """E-bit pairs consumed by one remote swap (two state teleportations)."""
+
+STATE_TELEPORT_EBIT_COST = 1
+"""E-bit pairs consumed by one one-way state teleportation."""
+
+STATE_TRANSFER_EBIT_COSTS: dict[str, int] = {
+    "rswap": REMOTE_SWAP_EBIT_COST,
+    "teleport": STATE_TELEPORT_EBIT_COST,
+}
+"""E-bit pairs per state-transfer op (teleportations, no cat-entanglement)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,9 +65,16 @@ class PhysicalQubit:
         return self.qubit_type == "computation"
 
     @property
+    def is_memory(self) -> bool:
+        """Return True when this is a storage-only memory qubit."""
+        return self.qubit_type == "memory"
+
+    @property
     def label(self) -> str:
-        """Return display label in q/c_<qpu>_<id> format."""
-        prefix = "c" if self.is_communication else "q"
+        """Return display label in q/c/m_<qpu>_<id> format."""
+        prefix = {"communication": "c", "memory": "m"}.get(
+            self.qubit_type, "q"
+        )
         return f"{prefix}_{self.qpu_id}_{self.qubit_id}"
 
     def __str__(self) -> str:
@@ -103,11 +121,11 @@ class NetworkGraph:
         for qubit, data in qubits.items():
             raw_id = _normalize_qubit_id(qubit)
             qubit_type = data.get("type")
-            if qubit_type not in {"computation", "communication"}:
+            if qubit_type not in _QUBIT_TYPES:
                 raise ValueError(
                     "Invalid qubit type for qubit "
                     f"{raw_id!r}: {qubit_type!r}. Expected "
-                    "'computation' or 'communication'."
+                    "'computation', 'communication' or 'memory'."
                 )
             if "processorId" not in data:
                 raise ValueError(
@@ -189,6 +207,15 @@ class NetworkGraph:
             if qubit_type == "communication"
         )
 
+    @property
+    def num_mem_qubits(self) -> int:
+        """Return the number of memory qubits in the network."""
+        return sum(
+            1
+            for qubit_type in self._qubit_type_map.values()
+            if qubit_type == "memory"
+        )
+
     def computation_qubits(self) -> list[PhysicalQubit]:
         """Return all computation qubit nodes in deterministic order."""
         return sorted(
@@ -199,6 +226,32 @@ class NetworkGraph:
             ),
             key=_network_qubit_sort_key,
         )
+
+    def memory_qubits(self) -> list[PhysicalQubit]:
+        """Return all memory qubit nodes in deterministic order."""
+        return sorted(
+            (
+                qubit
+                for qubit, qubit_type in self._qubit_type_map.items()
+                if qubit_type == "memory"
+            ),
+            key=_network_qubit_sort_key,
+        )
+
+    def memory_slots(self) -> dict[PhysicalQubit, int]:
+        """Map each memory qubit to its slot in its QPU's circuit register.
+
+        The distributed circuit numbers a QPU's memory after its computation
+        qubits, so the k-th memory qubit of a QPU with ``comp`` computation
+        qubits is register slot ``comp + k`` (``q<qpu>[comp + k]``).
+        """
+        comp_count = Counter(q.qpu_id for q in self.computation_qubits())
+        seen: Counter[int] = Counter()
+        slots: dict[PhysicalQubit, int] = {}
+        for qubit in self.memory_qubits():
+            slots[qubit] = comp_count[qubit.qpu_id] + seen[qubit.qpu_id]
+            seen[qubit.qpu_id] += 1
+        return slots
 
     def communication_qubits(self) -> list[PhysicalQubit]:
         """Return all communication qubit nodes in deterministic order."""
@@ -249,6 +302,18 @@ class NetworkGraph:
         """
         return [
             len(qubit_groups["communication"])
+            for qubit_groups in self._processor_qubit_groups()
+        ]
+
+    def mem_qubits_per_qpu(self) -> list[int]:
+        """Return the number of memory qubits for each QPU.
+
+        Returns:
+            Counts of memory qubits per QPU, ordered by processor ID. Zero for
+            every QPU when the topology declares no memory qubits.
+        """
+        return [
+            len(qubit_groups["memory"])
             for qubit_groups in self._processor_qubit_groups()
         ]
 
@@ -494,6 +559,32 @@ class NetworkGraph:
         )
         hops = len(path) - 1
         return REMOTE_SWAP_EBIT_COST * hops
+
+    def state_teleport_ebit_cost(self, qpu_a: int, qpu_b: int) -> int:
+        """Return the cost of a one-way state teleport between two QPUs.
+
+        Each hop is one teleportation over one e-bit pair, so a route of
+        ``h`` hops costs ``h`` pairs, half of a routed remote swap.
+
+        Args:
+            qpu_a: Source QPU ID.
+            qpu_b: Destination QPU ID.
+
+        Returns:
+            Routed teleport cost in e-bit pairs.
+
+        Raises:
+            ValueError: If no QPU route is available.
+        """
+        if qpu_a == qpu_b:
+            return 0
+        path = self._shortest_qpu_path_with_min_pairs(
+            source_qpu_id=qpu_a,
+            target_qpu_id=qpu_b,
+            min_pairs=1,
+            pair_counts=self._remote_comm_pair_counts(),
+        )
+        return STATE_TELEPORT_EBIT_COST * (len(path) - 1)
 
     def _remote_comm_pair_counts(self) -> dict[tuple[int, int], int]:
         """Count simultaneously usable comm pairs between QPU pairs.
@@ -873,7 +964,7 @@ class NetworkGraph:
     def _processor_qubit_groups(
         self,
     ) -> list[dict[str, list[PhysicalQubit]]]:
-        """Return computation and communication qubits for each processor."""
+        """Return computation, communication and memory qubits per processor."""
         processors = self._network_data["processors"]
         sorted_processor_ids = sorted(
             processors.keys(),
@@ -895,12 +986,17 @@ class NetworkGraph:
                             self._resolve_qubit_node(qubit_id)
                             for qubit_id in qubits.get("communication", [])
                         ],
+                        "memory": [
+                            self._resolve_qubit_node(qubit_id)
+                            for qubit_id in qubits.get("memory", [])
+                        ],
                     }
                 )
                 continue
 
             comp_ids: list[PhysicalQubit] = []
             comm_ids: list[PhysicalQubit] = []
+            mem_ids: list[PhysicalQubit] = []
             for qubit_id in _normalize_qubit_ids(qubits):
                 if qubit_id not in self._raw_id_to_qubit:
                     raise ValueError(
@@ -912,16 +1008,19 @@ class NetworkGraph:
                     comp_ids.append(network_qubit)
                 elif qubit_type == "communication":
                     comm_ids.append(network_qubit)
+                elif qubit_type == "memory":
+                    mem_ids.append(network_qubit)
                 else:
                     raise ValueError(
                         "Invalid qubit type for qubit "
                         f"{qubit_id!r}: {qubit_type!r}. Expected "
-                        "'computation' or 'communication'."
+                        "'computation', 'communication' or 'memory'."
                     )
             grouped.append(
                 {
                     "computation": comp_ids,
                     "communication": comm_ids,
+                    "memory": mem_ids,
                 }
             )
 
@@ -994,10 +1093,10 @@ def _resolve_local_qubit_index(
 def _parse_formatted_qubit_id(
     qubit_id: int | str,
 ) -> tuple[str, int, int] | None:
-    """Parse q/c_<qpu>_<idx> formatted IDs."""
+    """Parse q/c/m_<qpu>_<idx> formatted IDs."""
     if not isinstance(qubit_id, str):
         return None
-    match = re.fullmatch(r"([qc])_(\d+)_(\d+)", qubit_id)
+    match = re.fullmatch(r"([qcm])_(\d+)_(\d+)", qubit_id)
     if match is None:
         return None
     prefix = match.group(1)

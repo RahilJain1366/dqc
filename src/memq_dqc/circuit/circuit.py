@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, TypeAlias
 
 from openqasm3 import ast
@@ -29,6 +29,7 @@ from memq_dqc.circuit.dag.distributed import (
 )
 from memq_dqc.circuit.dag.remap import _circuit_qubit_to_physical_qubit
 from memq_dqc.circuit.op import Op
+from memq_dqc.network.network_graph import STATE_TRANSFER_EBIT_COSTS
 from memq_dqc.preprocessing.qasm.cleaning import extract_cleaned_statements
 from memq_dqc.preprocessing.qasm.io import load_qasm_program
 from memq_dqc.preprocessing.qasm.types import (
@@ -40,11 +41,13 @@ from memq_dqc.preprocessing.qasm.types import (
 )
 
 if TYPE_CHECKING:
-    from memq_dqc.builder.extract_utils import SwapOp
+    from memq_dqc.builder.extract_utils import MoveOp, SwapOp
     from memq_dqc.network import NetworkGraph, PhysicalQubit
     from memq_dqc.partition.partitioner import QPU
 
-_REMOTE_OP_NAMES = frozenset({"rcx", "rcp", "rcry", "rcz", "rswap"})
+_REMOTE_OP_NAMES = frozenset(
+    {"rcx", "rcp", "rcry", "rcz", *STATE_TRANSFER_EBIT_COSTS}
+)
 EbitPair: TypeAlias = tuple["PhysicalQubit", "PhysicalQubit"]
 EbitAssignment: TypeAlias = tuple[EbitPair, ...]
 EbitCandidatesByOpId: TypeAlias = dict[int, tuple[EbitAssignment, ...]]
@@ -237,6 +240,8 @@ class DistributedCircuit:
         dag: DAG derived from the distributed operations.
         ebit_candidates_by_op_id: Optional scheduler-facing e-bit candidates
             for remote operations when e-bit assignment is deferred.
+        memory_usage: Qubits on memory slots per QPU (``{qpu_id: count}``)
+            at the start of each window. Empty when compiled without memory.
     """
 
     program: ast.Program
@@ -247,6 +252,7 @@ class DistributedCircuit:
     num_local_swaps_added: int
     dag: DistributedCircuitDAG
     ebit_candidates_by_op_id: EbitCandidatesByOpId | None = None
+    memory_usage: list[dict[int, int]] = field(default_factory=list)
 
 
 class Circuit:
@@ -295,7 +301,7 @@ class Circuit:
     def build_distributed(
         self,
         remote_statement_ids: set[int],
-        swaps_schedule: list[list[SwapOp]],
+        swaps_schedule: list[list[SwapOp | MoveOp]],
         windows: list[list[Op]],
         schedule: list[dict[QPU, set[int]]],
         network: NetworkGraph,
@@ -303,6 +309,7 @@ class Circuit:
         comm_qubits_per_qpu: list[int] | None = None,
         ebit_assignment: bool = True,
         gate_group_op_ids: tuple[tuple[int, ...], ...] = (),
+        mem_qubits_per_qpu: list[int] | None = None,
     ) -> DistributedCircuit:
         """Populate the distributed representation for this circuit.
 
@@ -320,21 +327,27 @@ class Circuit:
                 viable e-bit pair candidates.
             gate_group_op_ids: Operation IDs for detected gate groups that may
                 share cat-entanglement in the emitted program.
+            mem_qubits_per_qpu: Optional memory budget by QPU. When any entry
+                is positive, ``swaps_schedule`` may contain one-way moves and
+                memory slots extend each QPU register.
 
         Returns:
             The populated distributed circuit representation.
         """
-        statements, num_local_swaps_added = build_distributed_statements(
-            statements=self.mono.statements,
-            remote_statement_ids=remote_statement_ids,
-            windows=windows,
-            swaps_schedule=swaps_schedule,
-            schedule=schedule,
-            network=network,
-            comp_qubits_per_qpu=comp_qubits_per_qpu,
-            comm_qubits_per_qpu=comm_qubits_per_qpu,
-            ebit_assignment=ebit_assignment,
-            gate_group_op_ids=gate_group_op_ids,
+        statements, num_local_swaps_added, memory_usage = (
+            build_distributed_statements(
+                statements=self.mono.statements,
+                remote_statement_ids=remote_statement_ids,
+                windows=windows,
+                swaps_schedule=swaps_schedule,
+                schedule=schedule,
+                network=network,
+                comp_qubits_per_qpu=comp_qubits_per_qpu,
+                comm_qubits_per_qpu=comm_qubits_per_qpu,
+                ebit_assignment=ebit_assignment,
+                gate_group_op_ids=gate_group_op_ids,
+                mem_qubits_per_qpu=mem_qubits_per_qpu,
+            )
         )
         ops = extract_ops(statements)
         ebit_candidates_by_op_id = (
@@ -358,6 +371,7 @@ class Circuit:
                 ignore_remote_ebit_dependencies=not ebit_assignment,
             ),
             ebit_candidates_by_op_id=ebit_candidates_by_op_id,
+            memory_usage=memory_usage,
         )
         self.distributed = distributed
         return distributed
@@ -431,10 +445,8 @@ def _build_ebit_candidates_by_op_id(
 def _expected_ebit_pair_count(ops: list[Op], op_index: int) -> int:
     """Return the number of EPR pairs consumed by an EPR-backed operation."""
     op = ops[op_index]
-    if op.name == "rswap":
-        # A remote swap teleports both states, one e-bit pair each.
-        return 2
-    return 1
+    # One pair per teleported state; cat-entangled gates use one pair.
+    return STATE_TRANSFER_EBIT_COSTS.get(op.name, 1)
 
 
 def _remote_ebit_candidates(
@@ -463,10 +475,8 @@ def _remote_ebit_candidates(
     )
     if expected_pairs is not None:
         expected_pair_count = expected_pairs
-    elif op.name == "rswap":
-        expected_pair_count = 2
     else:
-        expected_pair_count = 1
+        expected_pair_count = STATE_TRANSFER_EBIT_COSTS.get(op.name, 1)
     if expected_pair_count == 1:
         return tuple((pair,) for pair in pairs)
 

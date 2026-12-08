@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
@@ -92,6 +93,8 @@ class BasePartitioner(ABC):
         self._exact_cost: float | None = None
         self.schedule: PartitionSchedule | None = None
         self.windows: PartitionWindows | None = None
+        self.memory_budget: list[int] = [0] * len(network.qpu_ids())
+        """Usable memory qubits per QPU, in ``network.qpu_ids()`` order."""
 
     @abstractmethod
     def run(self) -> None:
@@ -181,6 +184,7 @@ class Partitioner:
         max_group_size: int | None = None,
         group_size_profile: SchedulerHardwareProfile | None = None,
         verbosity: Literal["quiet", "info", "debug"] = "quiet",
+        memory_budget: int | Sequence[int] | None = None,
     ) -> None:
         """Run the configured partitioning algorithm.
 
@@ -198,12 +202,25 @@ class Partitioner:
                 each gate group's duration to the EPR lifetime. When omitted
                 the EPR-lifetime cap is disabled.
             verbosity: Logging verbosity for this workflow call.
+            memory_budget: Memory qubits each QPU may use for storage, at
+                most what the topology provides. ``None`` uses all of it, an
+                ``int`` applies to every QPU, and a sequence gives one value
+                per QPU in ``network.qpu_ids()`` order. Topologies without
+                memory qubits only accept ``0`` (the ``None`` default).
 
         Updates:
             cost, schedule, and windows with the latest partitioning results.
+
+        Raises:
+            ValueError: If ``max_group_size`` is not positive or
+                ``memory_budget`` is negative, exceeds the topology's memory
+                qubits, or has the wrong length.
         """
         if max_group_size is not None and max_group_size < 1:
             raise ValueError("max_group_size must be positive when provided.")
+        self._algorithm.memory_budget = _resolve_memory_budget(
+            self.network, memory_budget
+        )
         self.circuit.distributed = None
         self._distributed_ebit_assignment = (
             True if ebit_assignment is None else ebit_assignment
@@ -218,6 +235,10 @@ class Partitioner:
                 type(self._algorithm).__name__,
             )
             self._algorithm.run()
+            if any(self._algorithm.memory_budget) and getattr(
+                self._algorithm, "one_way_moves", False
+            ):
+                self._keep_cheapest_memory_plan()
             schedule = self._algorithm.schedule
             if not schedule:
                 logger.warning(
@@ -296,6 +317,11 @@ class Partitioner:
     def network(self) -> NetworkGraph:
         """Return the network graph used by the configured algorithm."""
         return self._algorithm.network
+
+    @property
+    def memory_budget(self) -> list[int]:
+        """Return the memory qubits per QPU the latest run may use."""
+        return list(self._algorithm.memory_budget)
 
     @property
     def distributed_circuit(self) -> DistributedCircuit:
@@ -442,6 +468,69 @@ class Partitioner:
 
         return algo_class(network, program, **algo_kwargs)
 
+    def _keep_cheapest_memory_plan(self) -> None:
+        """Keep the cheapest of three plans, by extracted e-bit count.
+
+        Candidates: memory with one-way moves (the plan just built), memory
+        without them, and no memory at all. The one-way pass is greedy per
+        window and routing through full QPUs costs extra, so memory can cost
+        more than none. Ties go to the plan using less memory machinery.
+        """
+        algo = cast(Any, self._algorithm)
+        budget = list(algo.memory_budget)
+        with_moves = self._extract_and_snapshot()
+        try:
+            algo.one_way_moves = False
+            algo.run()
+            without_moves = self._extract_and_snapshot()
+            algo.memory_budget = [0] * len(budget)
+            algo.run()
+            no_memory = self._extract_and_snapshot()
+        finally:
+            algo.one_way_moves = True
+            algo.memory_budget = budget
+        plans = {
+            "no memory": no_memory,
+            "memory without one-way moves": without_moves,
+            "memory with one-way moves": with_moves,
+        }
+        label, best = min(plans.items(), key=lambda item: item[1][0])
+        (
+            _,
+            algo.schedule,
+            algo.windows,
+            algo._reported_cost,
+            algo._exact_cost,
+            self.circuit.distributed,
+            algo.memory_budget,
+        ) = best
+        logger.info(
+            "Memory plans (e-bits): %s; kept %s.",
+            ", ".join(f"{name}={plan[0]}" for name, plan in plans.items()),
+            label,
+        )
+
+    def _extract_and_snapshot(self) -> tuple[Any, ...]:
+        """Extract the current plan; return its cost and the state to keep."""
+        algo = self._algorithm
+        self.circuit.distributed = None
+        try:
+            self._ensure_distributed_circuit()
+            cost = algo._exact_cost
+        except Exception as exc:  # unextractable plan loses the comparison
+            logger.warning("Memory plan extraction failed: %s", exc)
+            self.circuit.distributed = None
+            cost = None
+        return (
+            float("inf") if cost is None else cost,
+            algo.schedule,
+            algo.windows,
+            algo._reported_cost,
+            algo._exact_cost,
+            self.circuit.distributed,
+            list(algo.memory_budget),
+        )
+
     def _ensure_distributed_circuit(
         self,
         *,
@@ -458,6 +547,39 @@ class Partitioner:
             group_size_profile=self._distributed_group_size_profile,
             verbosity=verbosity,
         )
+
+
+def _resolve_memory_budget(
+    network: NetworkGraph,
+    memory_budget: int | Sequence[int] | None,
+) -> list[int]:
+    """Return a validated per-QPU memory budget.
+
+    Raises:
+        ValueError: If the budget is negative, exceeds the topology's memory
+            qubits on any QPU, or has the wrong length.
+    """
+    available = network.mem_qubits_per_qpu()
+    if memory_budget is None:
+        return available
+    if isinstance(memory_budget, int):
+        budget = [memory_budget] * len(available)
+    else:
+        budget = list(memory_budget)
+    if len(budget) != len(available):
+        raise ValueError(
+            f"memory_budget has {len(budget)} entries for "
+            f"{len(available)} QPUs."
+        )
+    for qpu_id, used, limit in zip(
+        network.qpu_ids(), budget, available, strict=True
+    ):
+        if not 0 <= used <= limit:
+            raise ValueError(
+                f"memory_budget {used} for QPU {qpu_id} must be between 0 "
+                f"and its {limit} memory qubits."
+            )
+    return budget
 
 
 def _resolve_network_input(network: NetworkInput) -> NetworkGraph:

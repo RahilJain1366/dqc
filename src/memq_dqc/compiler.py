@@ -26,7 +26,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -34,6 +35,7 @@ from memq_dqc.partition import Partitioner
 from memq_dqc.partition.partitioner import (
     NetworkInput,
     ProgramInput,
+    _resolve_memory_budget,
     _resolve_network_input,
     _resolve_program_input,
 )
@@ -146,6 +148,7 @@ class Compiler:
         max_group_size: int | None = None,
         group_size_profile: SchedulerHardwareProfile | None = None,
         verbosity: Literal["quiet", "info", "debug"] = "quiet",
+        memory_budget: int | Sequence[int] | None = None,
     ) -> None:
         """Compile the circuit for the configured network.
 
@@ -167,6 +170,17 @@ class Compiler:
                 each gate group's duration to the EPR lifetime. When omitted
                 the EPR-lifetime cap is disabled.
             verbosity: Logging verbosity for this workflow call.
+            memory_budget: Memory (storage-only) qubits each QPU may use,
+                bounded by the topology. ``None`` uses all of them, an
+                ``int`` applies to every QPU, and a sequence gives one value
+                per QPU. Memory lets a QPU hold more logical qubits than its
+                computation qubits between windows, so qubits can move with
+                a one-way ``teleport`` (one e-bit pair) instead of an
+                ``rswap`` (two). ``0`` reproduces compilation without memory.
+
+        Raises:
+            ValueError: If ``memory_budget`` is negative, exceeds the
+                topology's memory qubits, or has the wrong length.
         """
         self._partitioner.run(
             ebit_assignment=ebit_assignment,
@@ -174,6 +188,7 @@ class Compiler:
             max_group_size=max_group_size,
             group_size_profile=group_size_profile,
             verbosity=verbosity,
+            memory_budget=memory_budget,
         )
 
     @property
@@ -195,6 +210,35 @@ class Compiler:
     def cost(self) -> float | None:
         """Return the latest entanglement cost, if available."""
         return self._partitioner.cost
+
+    @property
+    def memory_usage(self) -> list[dict[int, int]]:
+        """Return memory qubits in use per QPU at the start of each window.
+
+        One ``{qpu_id: count}`` mapping per window, counting logical qubits
+        parked on memory slots. All zero when compiled without memory.
+        Extracts the distributed circuit on first access.
+        """
+        usage = self.distributed_circuit.memory_usage
+        if not usage:
+            idle = dict.fromkeys(self.network.qpu_ids(), 0)
+            return [dict(idle) for _ in self._partitioner.windows or ()]
+        return [dict(window) for window in usage]
+
+    @property
+    def peak_memory_per_qpu(self) -> dict[int, int]:
+        """Return the most memory qubits each QPU used in any window.
+
+        This is how much memory this compile actually used, useful for
+        sizing hardware from a sweep. Recompiling with ``memory_budget``
+        set to the peak need not reproduce the same result, because the
+        budget also changes what the partitioner produces.
+        """
+        usage = self.memory_usage
+        return {
+            qpu_id: max((window[qpu_id] for window in usage), default=0)
+            for qpu_id in self.network.qpu_ids()
+        }
 
     @property
     def distributed_circuit(self) -> DistributedCircuit:
@@ -348,6 +392,7 @@ class Compiler:
             group_gates=self._partitioner._distributed_group_gates,
             max_group_size=self._partitioner._distributed_max_group_size,
             hardware_profile=hardware_profile,
+            memory_budget=tuple(self._partitioner.memory_budget),
         )
         fingerprint = _fingerprint_from_parts(
             self.circuit.mono.program,
@@ -400,8 +445,12 @@ class Compiler:
         Raises:
             ValueError: If the placement is missing windows, its schedule and
                 windows differ in length, a window is not a partition of the
-                circuit's logical qubits, per-QPU counts differ across windows,
-                or a QPU id or qubit index is out of range for the network.
+                circuit's logical qubits, or a QPU id or qubit index is out of
+                range for the network. Without memory, per-QPU counts must
+                also match across windows and stay within computation
+                qubits. With a memory budget, each window may hold up to
+                computation + budget qubits per QPU, but only as many qubits
+                acted on in that window as it has computation qubits.
         """
         algorithm = self._partitioner._algorithm
         effective_windows = algorithm.windows if windows is None else windows
@@ -458,6 +507,16 @@ class Compiler:
                 strict=True,
             )
         )
+        memory_by_qpu = dict(
+            zip(
+                network.qpu_ids(),
+                self._partitioner.memory_budget,
+                strict=True,
+            )
+        )
+        # With memory, per-QPU counts may change between windows; instead
+        # each window keeps the qubits it acts on within computation slots.
+        use_memory = any(memory_by_qpu.values())
         num_logical_qubits = count_total_qubits(self.circuit.mono.program)
         logical_qubits = set(range(num_logical_qubits))
 
@@ -465,6 +524,9 @@ class Compiler:
         for window_idx, assignment in enumerate(schedule):
             assigned: list[int] = []
             counts: dict[int, int] = {}
+            active = {
+                q for op in windows[window_idx] for q in op.qubit_indices
+            }
             for qpu, qubits in assignment.items():
                 if qpu.id not in valid_qpu_ids:
                     raise ValueError(
@@ -480,12 +542,22 @@ class Compiler:
                             f"out of range for a circuit with "
                             f"{num_logical_qubits} logical qubits."
                         )
-                if len(qubits) > capacity_by_qpu[qpu.id]:
+                comp = capacity_by_qpu[qpu.id]
+                memory = memory_by_qpu[qpu.id]
+                if len(qubits) > comp + memory:
                     raise ValueError(
                         f"Injected placement window {window_idx} assigns "
                         f"{len(qubits)} logical qubits to QPU {qpu.id}, "
-                        f"exceeding its {capacity_by_qpu[qpu.id]} computation "
-                        "qubits."
+                        f"exceeding its {comp} computation "
+                        + (f"+ {memory} memory " if memory else "")
+                        + "qubits."
+                    )
+                acting = len(set(qubits) & active)
+                if use_memory and acting > comp:
+                    raise ValueError(
+                        f"Injected placement window {window_idx} has "
+                        f"{acting} qubits acted on by QPU {qpu.id}, more "
+                        f"than its {comp} computation qubits."
                     )
                 assigned.extend(qubits)
                 counts[qpu.id] = len(qubits)
@@ -507,7 +579,7 @@ class Compiler:
 
             if reference_counts is None:
                 reference_counts = counts
-            elif counts != reference_counts:
+            elif not use_memory and counts != reference_counts:
                 raise ValueError(
                     "Injected placement changes per-QPU qubit counts across "
                     f"windows (window {window_idx} has {counts}, expected "
@@ -609,6 +681,17 @@ def compile_scheduling_instance(
         group_gates=resolved_options.group_gates,
         max_group_size=resolved_options.max_group_size,
         verbosity=verbosity,
+        memory_budget=resolved_options.memory_budget,
+    )
+    # Record the requested budget (not the plan kept), so the fingerprint
+    # matches compute_scheduling_source_fingerprint for the same request.
+    resolved_options = replace(
+        resolved_options,
+        memory_budget=tuple(
+            _resolve_memory_budget(
+                compiler.network, resolved_options.memory_budget
+            )
+        ),
     )
     fingerprint = _fingerprint_from_parts(
         compiler.circuit.mono.program, compiler.network, resolved_options
@@ -751,6 +834,15 @@ def _fingerprint_from_parts(
     }
     if profile.overrides:
         canonical_options["hardware_overrides"] = profile.overrides
+    # ``None`` means every memory qubit in the topology, so hash that.
+    memory_budget = (
+        network.mem_qubits_per_qpu()
+        if options.memory_budget is None
+        else list(options.memory_budget)
+    )
+    if any(memory_budget):
+        # Only when memory is in use, so existing fingerprints are unchanged.
+        canonical_options["memory_budget"] = memory_budget
     canonical: dict[str, Any] = {
         "schema_version": _SCHEDULING_SOURCE_SCHEMA_VERSION,
         "qasm": dump_qasm_program(program),
