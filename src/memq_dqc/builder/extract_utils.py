@@ -140,6 +140,98 @@ class SwapOp:
     pos1: Pos
 
 
+@dataclass(frozen=True, slots=True)
+class MoveOp:
+    """One-way relocation of a logical qubit into free storage on a QPU."""
+
+    q: int
+    from_qpu: int
+    to_qpu: int
+
+
+def _synthesize_boundary_ops(
+    schedule: list[PartitionAssignment],
+    storage_by_qpu: dict[int, int],
+) -> list[list[SwapOp | MoveOp]]:
+    """Synthesize moves and swaps between windows with uneven partitions.
+
+    Unlike `synthesize_state_teleportation_swaps`, partition sizes may change
+    between windows as long as each QPU holds at most its storage capacity
+    (computation plus memory budget). A qubit whose destination has free
+    storage moves one way (`MoveOp`, one teleportation); only when the
+    destination is full is it exchanged with a qubit leaving that QPU
+    (`SwapOp`). Slots are chosen during lowering, so ``SwapOp`` positions
+    here only record the QPU of each operand.
+
+    Args:
+        schedule: Per-window mapping from QPU to its logical qubits.
+        storage_by_qpu: Maximum number of logical qubits each QPU may hold.
+
+    Returns:
+        Boundary operations per window transition, ``len(schedule) - 1``
+        lists in total.
+
+    Raises:
+        ValueError: If QPUs change between windows or a window exceeds a
+            QPU's storage capacity.
+    """
+    qpu_ids = sorted(qpu.id for qpu in schedule[0])
+    for window_idx, assignment in enumerate(schedule):
+        if sorted(qpu.id for qpu in assignment) != qpu_ids:
+            raise ValueError("QPU identities changed between timesteps.")
+        for qpu, qubits in assignment.items():
+            if len(qubits) > storage_by_qpu[qpu.id]:
+                raise ValueError(
+                    f"Window {window_idx} assigns {len(qubits)} qubits to QPU "
+                    f"{qpu.id}, exceeding its storage capacity "
+                    f"{storage_by_qpu[qpu.id]}."
+                )
+
+    ops_per_boundary: list[list[SwapOp | MoveOp]] = []
+    for prev, curr in zip(schedule, schedule[1:], strict=False):
+        location = {q: qpu.id for qpu, qubits in prev.items() for q in qubits}
+        target = {q: qpu.id for qpu, qubits in curr.items() for q in qubits}
+        count = {qpu.id: len(qubits) for qpu, qubits in prev.items()}
+        pending = sorted(q for q in location if location[q] != target[q])
+        ops: list[SwapOp | MoveOp] = []
+        while pending:
+            # Drain into free storage first: each move frees a slot at its
+            # source, which may unblock another move.
+            mover = next(
+                (
+                    q
+                    for q in pending
+                    if count[target[q]] < storage_by_qpu[target[q]]
+                ),
+                None,
+            )
+            if mover is not None:
+                src, dst = location[mover], target[mover]
+                ops.append(MoveOp(q=mover, from_qpu=src, to_qpu=dst))
+                count[src] -= 1
+                count[dst] += 1
+                location[mover] = dst
+                pending.remove(mover)
+                continue
+            # Every destination is full: break a cycle with an exchange. A
+            # full destination that some qubit must enter always holds a
+            # qubit that must leave, since it ends at or below capacity.
+            q0 = pending[0]
+            q1 = next(q for q in pending if location[q] == target[q0])
+            ops.append(
+                SwapOp(
+                    q0=q0,
+                    q1=q1,
+                    pos0=(location[q0], -1),
+                    pos1=(location[q1], -1),
+                )
+            )
+            location[q0], location[q1] = location[q1], location[q0]
+            pending = [q for q in pending if location[q] != target[q]]
+        ops_per_boundary.append(ops)
+    return ops_per_boundary
+
+
 def synthesize_state_teleportation_swaps(
     schedule: list[PartitionAssignment],
 ) -> list[list[SwapOp]]:

@@ -41,7 +41,7 @@ from memq_dqc.preprocessing.qasm.types import (
 )
 
 if TYPE_CHECKING:
-    from memq_dqc.builder.extract_utils import SwapOp
+    from memq_dqc.builder.extract_utils import MoveOp, SwapOp
     from memq_dqc.network import NetworkGraph, PhysicalQubit
     from memq_dqc.partition.partitioner import QPU
 
@@ -298,7 +298,7 @@ class Circuit:
     def build_distributed(
         self,
         remote_statement_ids: set[int],
-        swaps_schedule: list[list[SwapOp]],
+        swaps_schedule: list[list[SwapOp | MoveOp]],
         windows: list[list[Op]],
         schedule: list[dict[QPU, set[int]]],
         network: NetworkGraph,
@@ -306,6 +306,7 @@ class Circuit:
         comm_qubits_per_qpu: list[int] | None = None,
         ebit_assignment: bool = True,
         gate_group_op_ids: tuple[tuple[int, ...], ...] = (),
+        mem_qubits_per_qpu: list[int] | None = None,
     ) -> DistributedCircuit:
         """Populate the distributed representation for this circuit.
 
@@ -323,6 +324,9 @@ class Circuit:
                 viable e-bit pair candidates.
             gate_group_op_ids: Operation IDs for detected gate groups that may
                 share cat-entanglement in the emitted program.
+            mem_qubits_per_qpu: Optional memory budget by QPU. When any entry
+                is positive, ``swaps_schedule`` may contain one-way moves and
+                memory slots extend each QPU register.
 
         Returns:
             The populated distributed circuit representation.
@@ -338,6 +342,7 @@ class Circuit:
             comm_qubits_per_qpu=comm_qubits_per_qpu,
             ebit_assignment=ebit_assignment,
             gate_group_op_ids=gate_group_op_ids,
+            mem_qubits_per_qpu=mem_qubits_per_qpu,
         )
         ops = extract_ops(statements)
         ebit_candidates_by_op_id = (

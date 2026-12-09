@@ -26,7 +26,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -34,6 +35,7 @@ from memq_dqc.partition import Partitioner
 from memq_dqc.partition.partitioner import (
     NetworkInput,
     ProgramInput,
+    _resolve_memory_budget,
     _resolve_network_input,
     _resolve_program_input,
 )
@@ -146,6 +148,7 @@ class Compiler:
         max_group_size: int | None = None,
         group_size_profile: SchedulerHardwareProfile | None = None,
         verbosity: Literal["quiet", "info", "debug"] = "quiet",
+        memory_budget: int | Sequence[int] | None = None,
     ) -> None:
         """Compile the circuit for the configured network.
 
@@ -167,6 +170,17 @@ class Compiler:
                 each gate group's duration to the EPR lifetime. When omitted
                 the EPR-lifetime cap is disabled.
             verbosity: Logging verbosity for this workflow call.
+            memory_budget: Memory (storage-only) qubits each QPU may use,
+                bounded by the topology. ``None`` uses all of them, an
+                ``int`` applies to every QPU, and a sequence gives one value
+                per QPU. Memory lets a QPU hold more logical qubits than its
+                computation qubits between windows, so qubits can move with
+                a one-way ``teleport`` (one e-bit pair) instead of an
+                ``rswap`` (two). ``0`` reproduces compilation without memory.
+
+        Raises:
+            ValueError: If ``memory_budget`` is negative, exceeds the
+                topology's memory qubits, or has the wrong length.
         """
         self._partitioner.run(
             ebit_assignment=ebit_assignment,
@@ -174,6 +188,7 @@ class Compiler:
             max_group_size=max_group_size,
             group_size_profile=group_size_profile,
             verbosity=verbosity,
+            memory_budget=memory_budget,
         )
 
     @property
@@ -348,6 +363,7 @@ class Compiler:
             group_gates=self._partitioner._distributed_group_gates,
             max_group_size=self._partitioner._distributed_max_group_size,
             hardware_profile=hardware_profile,
+            memory_budget=tuple(self._partitioner.memory_budget),
         )
         fingerprint = _fingerprint_from_parts(
             self.circuit.mono.program,
@@ -609,6 +625,17 @@ def compile_scheduling_instance(
         group_gates=resolved_options.group_gates,
         max_group_size=resolved_options.max_group_size,
         verbosity=verbosity,
+        memory_budget=resolved_options.memory_budget,
+    )
+    # Record the resolved requested budget, so the fingerprint
+    # matches compute_scheduling_source_fingerprint for the same request.
+    resolved_options = replace(
+        resolved_options,
+        memory_budget=tuple(
+            _resolve_memory_budget(
+                compiler.network, resolved_options.memory_budget
+            )
+        ),
     )
     fingerprint = _fingerprint_from_parts(
         compiler.circuit.mono.program, compiler.network, resolved_options
@@ -751,6 +778,15 @@ def _fingerprint_from_parts(
     }
     if profile.overrides:
         canonical_options["hardware_overrides"] = profile.overrides
+    # ``None`` means every memory qubit in the topology, so hash that.
+    memory_budget = (
+        network.mem_qubits_per_qpu()
+        if options.memory_budget is None
+        else list(options.memory_budget)
+    )
+    if any(memory_budget):
+        # Only when memory is in use, so existing fingerprints are unchanged.
+        canonical_options["memory_budget"] = memory_budget
     canonical: dict[str, Any] = {
         "schema_version": _SCHEDULING_SOURCE_SCHEMA_VERSION,
         "qasm": dump_qasm_program(program),

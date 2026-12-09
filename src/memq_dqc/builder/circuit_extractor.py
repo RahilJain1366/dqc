@@ -29,6 +29,9 @@ from openqasm3 import ast
 from memq_dqc._logging import StepTimer, workflow_logging
 from memq_dqc.builder.extract_utils import (
     GroupDurationLimit,
+    MoveOp,
+    SwapOp,
+    _synthesize_boundary_ops,
     identify_gate_groups,
     identify_remote_gates,
     synthesize_state_teleportation_swaps,
@@ -138,7 +141,26 @@ def extract_distributed_circuit(
 
         remote_analysis_timer = StepTimer()
         remote_gates = identify_remote_gates(circuit, partitioner)
-        swap_schedule = synthesize_state_teleportation_swaps(schedule)
+        memory_budget = partitioner.memory_budget
+        comp_qubits_per_qpu = partitioner.network.comp_qubits_per_qpu()
+        swap_schedule: list[list[SwapOp | MoveOp]]
+        if any(memory_budget):
+            swap_schedule = _synthesize_boundary_ops(
+                schedule,
+                {
+                    qpu_id: comp + mem
+                    for qpu_id, comp, mem in zip(
+                        partitioner.network.qpu_ids(),
+                        comp_qubits_per_qpu,
+                        memory_budget,
+                        strict=True,
+                    )
+                },
+            )
+        else:
+            swap_schedule = list(
+                synthesize_state_teleportation_swaps(schedule)
+            )
         num_swaps = sum(
             len(timestep_swaps) for timestep_swaps in swap_schedule
         )
@@ -179,7 +201,6 @@ def extract_distributed_circuit(
             total_grouped_gates / len(group_indices) if group_indices else 0
         )
         remote_statement_ids = {op.statement_id for op, _ in remote_gates}
-        comp_qubits_per_qpu = partitioner.network.comp_qubits_per_qpu()
         comm_qubits_per_qpu = partitioner.network.comm_qubits_per_qpu()
         num_comm_registers = (
             sum(1 for count in comm_qubits_per_qpu if count > 0)
@@ -198,6 +219,7 @@ def extract_distributed_circuit(
             network=partitioner.network,
             ebit_assignment=ebit_assignment,
             gate_group_op_ids=gate_group_op_ids,
+            mem_qubits_per_qpu=memory_budget,
         )
         logger.debug(
             "Built distributed circuit in %.3fs.",

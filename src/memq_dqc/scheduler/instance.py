@@ -81,6 +81,8 @@ class SchedulingCompileOptions:
             [SchedulerHardwareProfile][memq_dqc.scheduler.schedule.SchedulerHardwareProfile] can carry
             custom hardware parameters (gate, measurement, and entanglement
             timings) that override the selected profile's values.
+        memory_budget: Memory qubits per QPU the compile may use, or ``None``
+            for every memory qubit in the topology.
     """
 
     partitioner: str = "interaction"
@@ -90,6 +92,7 @@ class SchedulingCompileOptions:
     group_gates: bool = False
     max_group_size: int | None = None
     hardware_profile: Any | None = None
+    memory_budget: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
