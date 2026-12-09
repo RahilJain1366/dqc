@@ -18,12 +18,16 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Callable
 
+import networkx as nx
 from openqasm3 import ast
 
 # TODO: these imports should be as limited and repeatable as possible
 from memq_dqc._logging import StepTimer
+from memq_dqc.circuit.op import Op
 from memq_dqc.network import NetworkGraph
+from memq_dqc.network.network_graph import REMOTE_SWAP_EBIT_COST
 from memq_dqc.partition.partitioner import QPU, BasePartitioner
 from memq_dqc.partition.subroutines import kl_partition
 from memq_dqc.partition.utils import partition_cost
@@ -67,6 +71,8 @@ class InteractionPartitioner(BasePartitioner):
         """
         super().__init__(network, program, seed=seed)
         self.window_length = window_length
+        self.one_way_moves = True
+        """Whether memory mode also tries greedy one-way qubit moves."""
 
     def run(self) -> None:
         """Run the Interaction partitioning algorithm.
@@ -142,6 +148,22 @@ class InteractionPartitioner(BasePartitioner):
 
         self.windows = windows
         qpus = [QPU(id=qpu_id) for qpu_id in network_qpu_ids]
+        # With memory, a QPU may hold up to comp + budget qubits between
+        # windows, but only qubits idle in a window may sit beyond comp.
+        use_memory = any(self.memory_budget)
+        comp_sizes = self.network.comp_qubits_per_qpu()
+        storage_sizes = [
+            comp + mem
+            for comp, mem in zip(comp_sizes, self.memory_budget, strict=True)
+        ]
+
+        def _teleport_cost(part_a: int, part_b: int) -> float:
+            return float(
+                self.network.state_teleport_ebit_cost(
+                    network_qpu_ids[part_a], network_qpu_ids[part_b]
+                )
+            )
+
         initial_partition_timer = StepTimer()
         initial_subcircuit = create_initial_subcircuit_graph(
             num_qubits, windows[0]
@@ -167,6 +189,13 @@ class InteractionPartitioner(BasePartitioner):
         for window_idx, ops in enumerate(windows[1:], start=1):
             window_timer = StepTimer()
             previous_partition = window_partitions[-1]
+            if use_memory:
+                previous_partition = _repair_active_overflow(
+                    previous_partition,
+                    {q for op in ops for q in op.qubit_indices},
+                    comp_sizes,
+                    storage_sizes,
+                )
             partition_map = qubit_partition_map(previous_partition)
             window_graph, active_qubits = build_window_interaction_graph(
                 ops, partition_map
@@ -210,13 +239,25 @@ class InteractionPartitioner(BasePartitioner):
                 qpu_ids=network_qpu_ids,
             )
             if candidate_cost <= previous_cost:
-                window_partitions.append(candidate_partition)
+                chosen_partition = candidate_partition
                 total_entanglement_cost += candidate_cost
                 decision = "accepted"
             else:
-                window_partitions.append(previous_partition)
+                chosen_partition = previous_partition
                 total_entanglement_cost += previous_cost
                 decision = "reused_previous"
+            if use_memory and self.one_way_moves:
+                chosen_partition, gain = _improve_with_one_way_moves(
+                    chosen_partition,
+                    previous_partition,
+                    ops,
+                    comp_sizes,
+                    storage_sizes,
+                    gate_cost=_remote_ebit_multiplier,
+                    move_cost=_teleport_cost,
+                )
+                total_entanglement_cost -= gain
+            window_partitions.append(chosen_partition)
 
             logger.debug(
                 "Window %d processed in %.3fs: active_qubits=%d "
@@ -283,6 +324,113 @@ def _effective_partition_sizes(
         excess -= removable
 
     return effective_sizes
+
+
+def _repair_active_overflow(
+    partition: list[set[int]],
+    window_qubits: set[int],
+    comp_sizes: list[int],
+    storage_sizes: list[int],
+) -> list[set[int]]:
+    """Move qubits so no QPU acts on more qubits than its comp slots.
+
+    A QPU over its computation capacity for this window sends an acting
+    qubit to a QPU with spare computation capacity. If that QPU's storage is
+    then over capacity, one of its idle qubits goes back the other way.
+    Always succeeds when the circuit fits in total computation capacity.
+    """
+    repaired = [set(part) for part in partition]
+    while True:
+        over = next(
+            (
+                idx
+                for idx, part in enumerate(repaired)
+                if len(part & window_qubits) > comp_sizes[idx]
+            ),
+            None,
+        )
+        if over is None:
+            return repaired
+        under = next(
+            idx
+            for idx, part in enumerate(repaired)
+            if len(part & window_qubits) < comp_sizes[idx]
+        )
+        qubit = min(repaired[over] & window_qubits)
+        repaired[over].remove(qubit)
+        repaired[under].add(qubit)
+        if len(repaired[under]) > storage_sizes[under]:
+            idle = min(repaired[under] - window_qubits)
+            repaired[under].remove(idle)
+            repaired[over].add(idle)
+
+
+def _improve_with_one_way_moves(
+    partition: list[set[int]],
+    previous_partition: list[set[int]],
+    ops: list[Op],
+    comp_sizes: list[int],
+    storage_sizes: list[int],
+    *,
+    gate_cost: Callable[[int, int], float],
+    move_cost: Callable[[int, int], float],
+) -> tuple[list[set[int]], float]:
+    """Greedily relocate single interacting qubits into spare storage.
+
+    A move is taken when the window's remote-gate cost saved exceeds the
+    one-way teleport cost from the qubit's previous QPU, and the destination
+    has a spare computation slot for this window and spare storage. Gate
+    costs are unbiased e-bit estimates: a remote ``swap`` costs two pairs.
+
+    Returns:
+        The improved partition and the total estimated e-bit saving.
+    """
+    window_qubits = {q for op in ops for q in op.qubit_indices}
+    window_graph = nx.Graph()
+    for op in ops:
+        if not op.is_two_qubit:
+            continue
+        a, b = op.qubit_indices[:2]
+        pairs = REMOTE_SWAP_EBIT_COST if op.name == "swap" else 1
+        weight = window_graph.get_edge_data(a, b, {"weight": 0})["weight"]
+        window_graph.add_edge(a, b, weight=weight + pairs)
+    improved = [set(part) for part in partition]
+    home = qubit_partition_map(previous_partition)
+    total_gain = 0.0
+
+    def placement_cost(qubit: int, part: int, where: dict[int, int]) -> float:
+        gates = sum(
+            data.get("weight", 1.0) * gate_cost(part, where[neighbor])
+            for neighbor, data in window_graph[qubit].items()
+            if where[neighbor] != part
+        )
+        return gates + (
+            move_cost(home[qubit], part) if home[qubit] != part else 0.0
+        )
+
+    for _ in range(len(window_graph) * len(improved)):
+        where = qubit_partition_map(improved)
+        best: tuple[float, int, int] | None = None
+        for qubit in sorted(window_graph.nodes):
+            src = where[qubit]
+            current = placement_cost(qubit, src, where)
+            for dst in range(len(improved)):
+                if (
+                    dst == src
+                    or len(improved[dst] & window_qubits) >= comp_sizes[dst]
+                    or len(improved[dst]) >= storage_sizes[dst]
+                ):
+                    continue
+                gain = current - placement_cost(qubit, dst, where)
+                if gain > 0 and (best is None or gain > best[0]):
+                    best = (gain, qubit, dst)
+        if best is None:
+            break
+        gain, qubit, dst = best
+        improved[where[qubit]].remove(qubit)
+        improved[dst].add(qubit)
+        total_gain += gain
+    return improved, total_gain
 
 
 def _merge_partitions_with_active(

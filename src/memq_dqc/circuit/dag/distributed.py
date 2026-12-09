@@ -224,7 +224,7 @@ def build_distributed_statements(
     ebit_assignment: bool = True,
     gate_group_op_ids: tuple[tuple[int, ...], ...] = (),
     mem_qubits_per_qpu: list[int] | None = None,
-) -> tuple[list[CleanedStatement], int]:
+) -> tuple[list[CleanedStatement], int, list[dict[int, int]]]:
     """Build distributed program statements with remote operations.
 
     Utilizes partition to remap circuit qubits to physical qubits, then
@@ -256,7 +256,9 @@ def build_distributed_statements(
             ``comp_qubits_per_qpu``.
 
     Returns:
-        The updated cleaned statements and the number of inserted local swaps.
+        The updated cleaned statements, the number of inserted local swaps,
+        and per-window memory usage (``{qpu_id: qubits on memory slots}`` at
+        the start of each window; empty without memory).
 
     Raises:
         ValueError: If window, schedule, or swap dimensions are invalid.
@@ -631,7 +633,11 @@ def build_distributed_statements(
         ),
         comm_qubits_per_qpu if ebit_assignment else None,
     )
-    return distributed_statements, local_swaps_added
+    return (
+        distributed_statements,
+        local_swaps_added,
+        memory.usage if memory is not None else [],
+    )
 
 
 def _build_local_boundary_swap(swap: SwapOp) -> CleanedQuantumGate:
@@ -892,6 +898,8 @@ class _MemoryLayout:
     network: NetworkGraph
     keep: set[int] = field(default_factory=set)
     """Qubits the next window acts on; kept on computation slots if possible."""
+    usage: list[dict[int, int]] = field(default_factory=list)
+    """Qubits on memory slots per QPU at the start of each window."""
 
     def _occupant(self, pos: tuple[int, int]) -> int | None:
         return next((q for q, p in self.placement.items() if p == pos), None)
@@ -1020,4 +1028,10 @@ class _MemoryLayout:
                     f"its {self.comp[qpu]} computation slots."
                 )
             statements.append(self._local_swap(qpu, slot, target))
+        # fixup runs once at the start of every window: record occupancy.
+        in_memory = dict.fromkeys(self.comp, 0)
+        for qpu, slot in self.placement.values():
+            if slot >= self.comp[qpu]:
+                in_memory[qpu] += 1
+        self.usage.append(in_memory)
         return statements

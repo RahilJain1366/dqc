@@ -840,3 +840,72 @@ def test_des_link_fifo_schedule_regenerates_expired_pairs(
     assert rswap_op.start_time == 60.0
     assert rswap_op.duration == 1072.0
     assert schedule.makespan == 1132.0
+
+
+@pytest.fixture(scope="module")
+def memory_compiler(tmp_path_factory):
+    import json
+
+    from memq_dqc import Compiler
+    from memq_dqc.assets import circuit_path
+    from memq_dqc.network import generate_network
+
+    path = tmp_path_factory.mktemp("net") / "net.json"
+    path.write_text(
+        json.dumps(generate_network(4, 7, "ring", memory_qubits_per_qpu=2))
+    )
+    compiler = Compiler(circuit_path("adder_n28"), str(path))
+    compiler.compile()
+    return compiler
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_teleport_and_memory_swaps_lock_their_qubits(memory_compiler, seed):
+    """No two operations overlap on a qubit, memory slots included.
+
+    A teleport holds its source slot, destination slot and communication
+    pair for its whole duration, and local swaps into memory slots wait for
+    a teleport that shares a slot with them.
+    """
+    scheduler = Scheduler(
+        memory_compiler, algo="des_link_fifo", algo_kwargs={"seed": seed}
+    )
+    scheduler.run()
+    ops = [
+        op
+        for op in scheduler.schedule.operations
+        if isinstance(op, schedule_module.ScheduledOperation)
+    ]
+    comp = 7  # memory slots are q<qpu>[7] and q<qpu>[8]
+    on_memory = [
+        op
+        for op in ops
+        if any(
+            q.startswith("q") and int(q.split("[")[1][:-1]) >= comp
+            for q in op.qubits
+        )
+    ]
+    teleports = [op for op in ops if op.name == "teleport"]
+    assert teleports and on_memory
+    for op in teleports:
+        data = [q for q in op.qubits if q.startswith("q")]
+        comm = [q for q in op.qubits if q.startswith("c")]
+        assert len(data) == 2 and len(comm) == 2
+        assert data[0].split("[")[0] != data[1].split("[")[0]  # two QPUs
+    # A memory swap and a teleport share a computation slot somewhere.
+    assert any(
+        set(swap.qubits) & set(tele.qubits)
+        for swap in on_memory
+        for tele in teleports
+    )
+
+    by_qubit: dict[str, list] = {}
+    for op in ops:
+        for qubit in op.qubits:
+            by_qubit.setdefault(qubit, []).append(op)
+    for qubit, timeline in by_qubit.items():
+        timeline.sort(key=lambda op: op.start_time)
+        for first, second in zip(timeline, timeline[1:], strict=False):
+            assert second.start_time >= first.end_time - 1e-9, (
+                f"{first.name} and {second.name} overlap on {qubit}"
+            )

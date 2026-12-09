@@ -13,6 +13,9 @@ from memq_dqc.builder.extract_utils import (
 )
 from memq_dqc.network import NetworkGraph, generate_network
 from memq_dqc.partition import QPU
+from memq_dqc.partition.interaction.interaction import (
+    _repair_active_overflow,
+)
 from memq_dqc.partition.partitioner import _resolve_memory_budget
 
 
@@ -66,12 +69,35 @@ def test_resolve_memory_budget(tmp_path):
             _resolve_memory_budget(network, bad)
 
 
+def test_repair_moves_active_qubit_to_spare_comp_slot():
+    repaired = _repair_active_overflow(
+        [{0, 1, 2}, {3}], {0, 1, 2}, comp_sizes=[2, 2], storage_sizes=[3, 3]
+    )
+    assert repaired == [{1, 2}, {0, 3}]
+
+
+def test_repair_sends_idle_qubit_back_when_storage_is_full():
+    repaired = _repair_active_overflow(
+        [{0, 1, 2}, {3, 4}], {0, 1, 2}, comp_sizes=[2, 2], storage_sizes=[3, 2]
+    )
+    assert repaired == [{1, 2, 3}, {0, 4}]
+
+
 def test_state_teleport_costs_one_ebit_per_hop(tmp_path):
     network = NetworkGraph(_network_path(tmp_path, 3, 2, "chain", 1))
     a, b, c = network.qpu_ids()
     assert network.state_teleport_ebit_cost(a, a) == 0
     assert network.state_teleport_ebit_cost(a, b) == 1
     assert network.state_teleport_ebit_cost(a, c) == 2
+
+
+def test_compile_with_memory_emits_teleport_and_verifies(tmp_path):
+    compiler = Compiler(
+        circuit_path("qft_n5"), _network_path(tmp_path, 3, 2, "chain", 1)
+    )
+    compiler.compile(memory_budget=1)
+    assert _count(compiler.distributed_qasm, "teleport") >= 1
+    assert compiler.verify()
 
 
 def test_zero_memory_budget_matches_network_without_memory(tmp_path):
@@ -88,6 +114,94 @@ def test_zero_memory_budget_matches_network_without_memory(tmp_path):
     assert _count(unused.distributed_qasm, "rswap") == _count(
         plain.distributed_qasm, "rswap"
     )
+
+
+def test_memory_does_not_raise_cost_over_greedy_one_way_moves(tmp_path):
+    # qft_n10 on a 2x5 chain: greedy one-way moves alone cost 32 > 31.
+    costs = []
+    for memory in (0, 1):
+        compiler = Compiler(
+            circuit_path("qft_n10"),
+            _network_path(tmp_path, 2, 5, "chain", memory),
+        )
+        compiler.compile()
+        costs.append(compiler.cost)
+    assert costs[1] <= costs[0]
+
+
+@pytest.fixture(scope="module")
+def adder_with_memory(tmp_path_factory):
+    path = _network_path(tmp_path_factory.mktemp("net"), 4, 7, "ring", 2)
+    compiler = Compiler(circuit_path("adder_n28"), path)
+    compiler.compile()
+    return compiler
+
+
+def test_memory_usage_report(adder_with_memory):
+    compiler = adder_with_memory
+    usage = compiler.memory_usage
+    qpus = compiler.network.qpu_ids()
+    assert len(usage) == len(compiler.partitioner.windows)
+    assert all(set(window) == set(qpus) for window in usage)
+    assert all(0 <= n <= 2 for window in usage for n in window.values())
+    peak = compiler.peak_memory_per_qpu
+    assert peak == {q: max(window[q] for window in usage) for q in qpus}
+    assert any(peak.values())
+
+
+def test_memory_usage_is_zero_without_memory(tmp_path):
+    compiler = Compiler(
+        circuit_path("qft_n5"), _network_path(tmp_path, 3, 2, "chain", 0)
+    )
+    compiler.compile()
+    assert compiler.memory_usage
+    assert not any(n for w in compiler.memory_usage for n in w.values())
+    assert set(compiler.peak_memory_per_qpu.values()) == {0}
+
+
+def test_injected_placement_with_uneven_counts_is_accepted(adder_with_memory):
+    compiler = adder_with_memory
+    schedule = compiler.partitioner.schedule
+    assert len({tuple(sorted(map(len, w.values()))) for w in schedule}) > 1
+    assert compiler.recompile_with_placement(schedule).operations
+
+
+def _move(window, qubits, dst):
+    moved = {qpu: set(qs) - set(qubits) for qpu, qs in window.items()}
+    target = next(qpu for qpu in moved if qpu.id == dst)
+    moved[target] |= set(qubits)
+    return moved
+
+
+def test_injected_placement_rejects_memory_overflow(adder_with_memory):
+    compiler = adder_with_memory
+    schedule = list(compiler.partitioner.schedule)
+    others = sorted(
+        q for qpu, qs in schedule[0].items() if qpu.id != 0 for q in qs
+    )
+    schedule[0] = _move(schedule[0], others[:3], 0)  # 10 > 7 comp + 2 memory
+    with pytest.raises(ValueError, match="memory"):
+        compiler.recompile_with_placement(schedule)
+
+
+def test_injected_placement_rejects_too_many_acting_qubits(adder_with_memory):
+    compiler = adder_with_memory
+    schedule = list(compiler.partitioner.schedule)
+    windows = compiler.partitioner.windows
+    idx, window = next(
+        (i, w)
+        for i, w in enumerate(schedule)
+        if max(map(len, w.values())) <= 7
+    )
+    active = {q for op in windows[idx] for q in op.qubit_indices}
+    qpu0 = next(qpu for qpu in window if qpu.id == 0)
+    room = 9 - len(window[qpu0])
+    incoming = sorted(q for q in active - window[qpu0])[:room]
+    if len(window[qpu0] & active) + len(incoming) <= 7:
+        pytest.skip("not enough active qubits to overflow computation slots")
+    schedule[idx] = _move(window, incoming, 0)
+    with pytest.raises(ValueError, match="acted on"):
+        compiler.recompile_with_placement(schedule)
 
 
 def test_move_crosses_several_full_qpus(tmp_path):
@@ -159,3 +273,20 @@ def test_fingerprint_separates_memory_budgets(tmp_path):
             circuit, network, options=options
         )
         assert instance.source_fingerprint == key
+
+
+def test_animation_accepts_a_schedule_that_uses_memory(adder_with_memory):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from memq_dqc import Scheduler
+    from memq_dqc.visualization import animate_circuit_execution
+
+    scheduler = Scheduler(adder_with_memory)
+    scheduler.run()
+    used = {q for op in scheduler.schedule.operations for q in op.qubits}
+    assert "q0[7]" in used  # a memory slot
+    animation = animate_circuit_execution(
+        adder_with_memory.network, scheduler.schedule
+    )
+    assert animation is not None

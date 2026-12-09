@@ -20,7 +20,7 @@ import networkx as nx
 import pytest
 
 from memq_dqc import Compiler
-from memq_dqc.assets import list_networks, network_path
+from memq_dqc.assets import circuit_path, list_networks, network_path
 from memq_dqc.network import NetworkGraph, generate_network, validate_network
 
 FOUR_QUBIT_CIRCUIT = """OPENQASM 3.0;
@@ -197,3 +197,22 @@ def test_memory_qubits_per_qpu_accepts_one_count_per_qpu(tmp_path):
 def test_rejects_bad_per_qpu_memory_counts(bad):
     with pytest.raises(ValueError, match="memory_qubits_per_qpu"):
         generate_network(3, 4, memory_qubits_per_qpu=bad)
+
+
+def test_compile_with_uneven_memory(tmp_path):
+    path = tmp_path / "net.json"
+    path.write_text(
+        json.dumps(
+            generate_network(4, 7, "ring", memory_qubits_per_qpu=[2, 0, 1, 1])
+        )
+    )
+    compiler = Compiler(circuit_path("adder_n28"), str(path))
+    compiler.compile()
+    assert compiler.partitioner.memory_budget == [2, 0, 1, 1]
+    peak = compiler.peak_memory_per_qpu
+    assert all(
+        peak[q] <= cap
+        for q, cap in zip(
+            compiler.network.qpu_ids(), [2, 0, 1, 1], strict=True
+        )
+    )

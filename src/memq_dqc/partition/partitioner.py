@@ -467,19 +467,31 @@ class Partitioner:
         return algo_class(network, program, **algo_kwargs)
 
     def _keep_cheapest_memory_plan(self) -> None:
-        """Keep the cheaper of the memory plan and no memory, by e-bits.
+        """Keep the cheapest plan, by extracted e-bit count.
 
-        Moves through full QPUs cost extra, so memory can cost more than
-        none. A tie goes to no memory.
+        Candidates: the memory plan just built, the same plan without
+        one-way moves (for partitioners that make them), and no memory at
+        all. Moves through full QPUs cost extra and the one-way pass is
+        greedy per window, so memory can cost more than none. A tie goes to
+        the plan using less memory machinery.
         """
         algo = cast(Any, self._algorithm)
         budget = list(algo.memory_budget)
+        one_way = getattr(algo, "one_way_moves", False)
         plans = {"memory": self._extract_and_snapshot()}
         try:
+            if one_way:
+                algo.one_way_moves = False
+                algo.run()
+                plans["memory without one-way moves"] = (
+                    self._extract_and_snapshot()
+                )
             algo.memory_budget = [0] * len(budget)
             algo.run()
             plans["no memory"] = self._extract_and_snapshot()
         finally:
+            if one_way:
+                algo.one_way_moves = True
             algo.memory_budget = budget
         # On a tie, prefer the plan listed last (less memory machinery).
         label, best = min(reversed(plans.items()), key=lambda item: item[1][0])

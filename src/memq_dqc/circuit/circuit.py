@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, TypeAlias
 
 from openqasm3 import ast
@@ -240,6 +240,8 @@ class DistributedCircuit:
         dag: DAG derived from the distributed operations.
         ebit_candidates_by_op_id: Optional scheduler-facing e-bit candidates
             for remote operations when e-bit assignment is deferred.
+        memory_usage: Qubits on memory slots per QPU (``{qpu_id: count}``)
+            at the start of each window. Empty when compiled without memory.
     """
 
     program: ast.Program
@@ -250,6 +252,7 @@ class DistributedCircuit:
     num_local_swaps_added: int
     dag: DistributedCircuitDAG
     ebit_candidates_by_op_id: EbitCandidatesByOpId | None = None
+    memory_usage: list[dict[int, int]] = field(default_factory=list)
 
 
 class Circuit:
@@ -331,18 +334,20 @@ class Circuit:
         Returns:
             The populated distributed circuit representation.
         """
-        statements, num_local_swaps_added = build_distributed_statements(
-            statements=self.mono.statements,
-            remote_statement_ids=remote_statement_ids,
-            windows=windows,
-            swaps_schedule=swaps_schedule,
-            schedule=schedule,
-            network=network,
-            comp_qubits_per_qpu=comp_qubits_per_qpu,
-            comm_qubits_per_qpu=comm_qubits_per_qpu,
-            ebit_assignment=ebit_assignment,
-            gate_group_op_ids=gate_group_op_ids,
-            mem_qubits_per_qpu=mem_qubits_per_qpu,
+        statements, num_local_swaps_added, memory_usage = (
+            build_distributed_statements(
+                statements=self.mono.statements,
+                remote_statement_ids=remote_statement_ids,
+                windows=windows,
+                swaps_schedule=swaps_schedule,
+                schedule=schedule,
+                network=network,
+                comp_qubits_per_qpu=comp_qubits_per_qpu,
+                comm_qubits_per_qpu=comm_qubits_per_qpu,
+                ebit_assignment=ebit_assignment,
+                gate_group_op_ids=gate_group_op_ids,
+                mem_qubits_per_qpu=mem_qubits_per_qpu,
+            )
         )
         ops = extract_ops(statements)
         ebit_candidates_by_op_id = (
@@ -366,6 +371,7 @@ class Circuit:
                 ignore_remote_ebit_dependencies=not ebit_assignment,
             ),
             ebit_candidates_by_op_id=ebit_candidates_by_op_id,
+            memory_usage=memory_usage,
         )
         self.distributed = distributed
         return distributed

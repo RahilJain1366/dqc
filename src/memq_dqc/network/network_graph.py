@@ -21,7 +21,7 @@ The resulting graph reflects local and remote connectivity between qubits.
 
 import json
 import re
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -237,6 +237,21 @@ class NetworkGraph:
             ),
             key=_network_qubit_sort_key,
         )
+
+    def memory_slots(self) -> dict[PhysicalQubit, int]:
+        """Map each memory qubit to its slot in its QPU's circuit register.
+
+        The distributed circuit numbers a QPU's memory after its computation
+        qubits, so the k-th memory qubit of a QPU with ``comp`` computation
+        qubits is register slot ``comp + k`` (``q<qpu>[comp + k]``).
+        """
+        comp_count = Counter(q.qpu_id for q in self.computation_qubits())
+        seen: Counter[int] = Counter()
+        slots: dict[PhysicalQubit, int] = {}
+        for qubit in self.memory_qubits():
+            slots[qubit] = comp_count[qubit.qpu_id] + seen[qubit.qpu_id]
+            seen[qubit.qpu_id] += 1
+        return slots
 
     def communication_qubits(self) -> list[PhysicalQubit]:
         """Return all communication qubit nodes in deterministic order."""

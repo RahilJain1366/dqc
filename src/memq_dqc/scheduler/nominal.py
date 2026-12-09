@@ -293,21 +293,26 @@ def _build_qubit_and_seed_link_resources(
         link id to its resource and is later extended with any additional link
         referenced by an EPR demand.
     """
-    qubit_resources: list[SchedulingResource] = []
-    for qubit in network.computation_qubits():
-        qubit_resources.append(
-            SchedulingResource(
-                resource_id=_physical_qubit_label(qubit),
-                resource_type="computation",
-                qpu_id=qubit.qpu_id,
-                local_index=qubit.qubit_id,
-            )
+    qubit_resources = [
+        SchedulingResource(
+            resource_id=_physical_qubit_label(qubit),
+            resource_type=resource_type,
+            qpu_id=qubit.qpu_id,
+            local_index=qubit.qubit_id,
         )
-    for qubit in network.communication_qubits():
+        for resource_type, qubits in (
+            ("computation", network.computation_qubits()),
+            ("communication", network.communication_qubits()),
+        )
+        for qubit in qubits
+    ]
+    # Memory resource ids follow the circuit slot; ``local_index`` keeps the
+    # network id.
+    for qubit, slot in network.memory_slots().items():
         qubit_resources.append(
             SchedulingResource(
-                resource_id=_physical_qubit_label(qubit),
-                resource_type="communication",
+                resource_id=f"q{qubit.qpu_id}[{slot}]",
+                resource_type="memory",
                 qpu_id=qubit.qpu_id,
                 local_index=qubit.qubit_id,
             )

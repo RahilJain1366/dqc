@@ -212,6 +212,35 @@ class Compiler:
         return self._partitioner.cost
 
     @property
+    def memory_usage(self) -> list[dict[int, int]]:
+        """Return memory qubits in use per QPU at the start of each window.
+
+        One ``{qpu_id: count}`` mapping per window, counting logical qubits
+        parked on memory slots. All zero when compiled without memory.
+        Extracts the distributed circuit on first access.
+        """
+        usage = self.distributed_circuit.memory_usage
+        if not usage:
+            idle = dict.fromkeys(self.network.qpu_ids(), 0)
+            return [dict(idle) for _ in self._partitioner.windows or ()]
+        return [dict(window) for window in usage]
+
+    @property
+    def peak_memory_per_qpu(self) -> dict[int, int]:
+        """Return the most memory qubits each QPU used in any window.
+
+        This is how much memory this compile actually used, useful for
+        sizing hardware from a sweep. Recompiling with ``memory_budget``
+        set to the peak need not reproduce the same result, because the
+        budget also changes what the partitioner produces.
+        """
+        usage = self.memory_usage
+        return {
+            qpu_id: max((window[qpu_id] for window in usage), default=0)
+            for qpu_id in self.network.qpu_ids()
+        }
+
+    @property
     def distributed_circuit(self) -> DistributedCircuit:
         """Return the distributed circuit, extracting it on first access.
 
@@ -416,8 +445,12 @@ class Compiler:
         Raises:
             ValueError: If the placement is missing windows, its schedule and
                 windows differ in length, a window is not a partition of the
-                circuit's logical qubits, per-QPU counts differ across windows,
-                or a QPU id or qubit index is out of range for the network.
+                circuit's logical qubits, or a QPU id or qubit index is out of
+                range for the network. Without memory, per-QPU counts must
+                also match across windows and stay within computation
+                qubits. With a memory budget, each window may hold up to
+                computation + budget qubits per QPU, but only as many qubits
+                acted on in that window as it has computation qubits.
         """
         algorithm = self._partitioner._algorithm
         effective_windows = algorithm.windows if windows is None else windows
@@ -474,6 +507,16 @@ class Compiler:
                 strict=True,
             )
         )
+        memory_by_qpu = dict(
+            zip(
+                network.qpu_ids(),
+                self._partitioner.memory_budget,
+                strict=True,
+            )
+        )
+        # With memory, per-QPU counts may change between windows; instead
+        # each window keeps the qubits it acts on within computation slots.
+        use_memory = any(memory_by_qpu.values())
         num_logical_qubits = count_total_qubits(self.circuit.mono.program)
         logical_qubits = set(range(num_logical_qubits))
 
@@ -481,6 +524,9 @@ class Compiler:
         for window_idx, assignment in enumerate(schedule):
             assigned: list[int] = []
             counts: dict[int, int] = {}
+            active = {
+                q for op in windows[window_idx] for q in op.qubit_indices
+            }
             for qpu, qubits in assignment.items():
                 if qpu.id not in valid_qpu_ids:
                     raise ValueError(
@@ -496,12 +542,22 @@ class Compiler:
                             f"out of range for a circuit with "
                             f"{num_logical_qubits} logical qubits."
                         )
-                if len(qubits) > capacity_by_qpu[qpu.id]:
+                comp = capacity_by_qpu[qpu.id]
+                memory = memory_by_qpu[qpu.id]
+                if len(qubits) > comp + memory:
                     raise ValueError(
                         f"Injected placement window {window_idx} assigns "
                         f"{len(qubits)} logical qubits to QPU {qpu.id}, "
-                        f"exceeding its {capacity_by_qpu[qpu.id]} computation "
-                        "qubits."
+                        f"exceeding its {comp} computation "
+                        + (f"+ {memory} memory " if memory else "")
+                        + "qubits."
+                    )
+                acting = len(set(qubits) & active)
+                if use_memory and acting > comp:
+                    raise ValueError(
+                        f"Injected placement window {window_idx} has "
+                        f"{acting} qubits acted on by QPU {qpu.id}, more "
+                        f"than its {comp} computation qubits."
                     )
                 assigned.extend(qubits)
                 counts[qpu.id] = len(qubits)
@@ -523,7 +579,7 @@ class Compiler:
 
             if reference_counts is None:
                 reference_counts = counts
-            elif counts != reference_counts:
+            elif not use_memory and counts != reference_counts:
                 raise ValueError(
                     "Injected placement changes per-QPU qubit counts across "
                     f"windows (window {window_idx} has {counts}, expected "
@@ -627,7 +683,7 @@ def compile_scheduling_instance(
         verbosity=verbosity,
         memory_budget=resolved_options.memory_budget,
     )
-    # Record the resolved requested budget, so the fingerprint
+    # Record the requested budget (not the plan kept), so the fingerprint
     # matches compute_scheduling_source_fingerprint for the same request.
     resolved_options = replace(
         resolved_options,
